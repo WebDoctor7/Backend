@@ -45,7 +45,7 @@ Internship_Project/
 ├── uploads/                     # Shared Docker volume for rasterized CAD images
 ├── BOM.png                      # Sample BOM test image
 ├── CAD_ex.jpg                   # Sample CAD drawing test image
-├── sample.png                   # Sample drawing test image
+├── Samples/BOM.png                   # Sample drawing test image
 └── Backend_Development_Internship_Task.pdf
 ```
 
@@ -354,7 +354,7 @@ echo "Created Request: $REQ_ID"
 RUN_ID=$(curl -s -X POST "http://127.0.0.1:8000/requests/$REQ_ID/runs" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: demo-key-001" \
-  -F "file=@sample.png;type=image/png" \
+  -F "file=@Samples/BOM.png;type=image/png" \
   -F "prompt=Summarize this CAD drawing and check visible BOM dimensions." \
   | jq -r '.run_id')
 echo "Started Run: $RUN_ID"
@@ -373,7 +373,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8000/runs/$RUN_ID/st
 curl -i -X POST "http://127.0.0.1:8000/requests/$REQ_ID/runs" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: demo-key-001" \
-  -F "file=@sample.png;type=image/png" \
+  -F "file=@Samples/BOM.png;type=image/png" \
   -F "prompt=DIFFERENT PROMPT TO TRIGGER 409"
 ```
 
