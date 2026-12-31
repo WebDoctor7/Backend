@@ -1,0 +1,100 @@
+services:
+  db:
+    image: postgres:16
+    container_name: intern-pg
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_system}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db_init:/docker-entrypoint-initdb.d:ro  
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-agent_system}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  migrate:
+    build: .
+    container_name: db-migrate
+    command: alembic upgrade head
+    environment:
+      # Stays as postgres:postgres so Alembic can migrate both schemas
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-agent_system}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  agent-service:
+    build: .
+    container_name: agent-service
+    command: uvicorn agent_service:app --host 0.0.0.0 --port 8002
+    environment:
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-ollama}     # Switches between ollama and mock
+      OLLAMA_URL: http://host.docker.internal:11434/api/chat
+      VISION_MODEL: moondream
+      TEXT_MODEL: qwen3.5:2b-q4_K_M
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-dev-internal-service-key}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  orchestrator:
+    build: .
+    container_name: orchestrator
+    command: uvicorn orchestrator:app --host 0.0.0.0 --port 8001
+    environment:
+      # Uses workflow_user instead of postgres
+      DATABASE_URL: postgresql+psycopg://workflow_user:workflow_pass@db:5432/${POSTGRES_DB:-agent_system}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-dev-internal-service-key}
+      UPLOAD_DIR: /app/uploads
+    volumes:
+      - upload_data:/app/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    container_name: workflow-worker
+    command: python worker.py
+    environment:
+      # Uses workflow_user instead of postgres
+      DATABASE_URL: postgresql+psycopg://workflow_user:workflow_pass@db:5432/${POSTGRES_DB:-agent_system}
+      AGENT_BASE_URL: http://agent-service:8002
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-dev-internal-service-key}
+      LEASE_SECONDS: 180
+      POLL_INTERVAL: 2.0
+    volumes:
+      - upload_data:/app/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      agent-service:
+        condition: service_started
+    restart: unless-stopped
+
+  request-api:
+    build: .
+    container_name: request-api
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    environment:
+      # Uses api_user instead of postgres
+      DATABASE_URL: postgresql+psycopg://api_user:api_pass@db:5432/${POSTGRES_DB:-agent_system}
+      ORCHESTRATOR_URL: http://orchestrator:8001
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-dev-internal-service-key}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-secret-key-change-in-production-32b}
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      orchestrator:
+        condition: service_started
+
+volumes:
+  pg_data:
+  upload_data:

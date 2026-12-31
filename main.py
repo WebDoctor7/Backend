@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
-import os
 from enum import Enum
-from typing import List, Dict
+import os
+from typing import Dict, List, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+import httpx
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 import jwt
 from jwt.exceptions import InvalidTokenError
@@ -13,17 +14,14 @@ from sqlalchemy import Column, DateTime, String, Text, create_engine, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-# Monolithic? -> Microservices
-# Async?
-
-
-
-# Environment and keys
+# Environment & Configuration
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql+psycopg://postgres:postgres@localhost:5432/agent_system",
-) # Docker postgres container
+)
+ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "http://127.0.0.1:8001")
+INTERNAL_SERVICE_KEY = os.getenv("INTERNAL_SERVICE_KEY", "dev-internal-service-key")
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-secret-change-in-production")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
@@ -32,14 +30,15 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# Demo users with RBAC
+
+# Demo Users & RBAC
+
 class Role(str, Enum):
-    ADMIN = "admin"       # read all, create, delete
-    MANAGER = "manager"   # read all, create
-    VIEWER = "viewer"     # read own only
+    ADMIN = "admin"       # Read all, create, run, delete
+    MANAGER = "manager"   # Read all, create, run
+    VIEWER = "viewer"     # Read own requests & runs only
 
 
-# 4 demo users mapped to password and role
 DEMO_USERS: Dict[str, dict] = {
     "admin": {"password": "admin123", "role": Role.ADMIN},
     "manager": {"password": "manager123", "role": Role.MANAGER},
@@ -64,33 +63,26 @@ class RequestRecord(Base):
     )
 
 
-with engine.begin() as conn:
-    conn.execute(text("CREATE SCHEMA IF NOT EXISTS api;"))
-Base.metadata.create_all(bind=engine)
-
-
-# Pydantic Contracts (Requests, Responses, OAuth2 Token, Error Schema)
+# Pydantic Contracts
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    role: Role
+
 
 class CurrentUser(BaseModel):
     username: str
     role: Role
 
+
 class RequestCreate(BaseModel):
-    title: str = Field(
-        ...,
-        min_length=3,
-        max_length=255,
-        examples=["Customer Refund Plan"],
-    )
+    title: str = Field(..., min_length=3, max_length=255, examples=["Bracket CAD BOM Check"])
     description: str = Field(
         ...,
         min_length=5,
         max_length=5000,
-        examples=["Prepare a plan for handling customer refund requests."],
+        examples=["Summarize this CAD drawing, identify its parts, and check if any BOM details or dimensions are visible."],
     )
 
 
@@ -108,7 +100,7 @@ class ErrorResponse(BaseModel):
     detail: str
 
 
-# Dependencies: Database Session & OAuth2 Bearer Verification
+# Dependencies: DB, OAuth2 JWT & RBAC
 
 def get_db():
     db = SessionLocal()
@@ -118,7 +110,6 @@ def get_db():
         db.close()
 
 
-# Configures OpenAPI /docs to display the OAuth2 "Authorize" button
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
@@ -136,16 +127,16 @@ def get_current_owner(token: str = Depends(oauth2_scheme)) -> CurrentUser:
     )
     try:
         payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
-        username: str | None = payload.get("sub")
-        role_str: str | None = payload.get("role")
+        username: Optional[str] = payload.get("sub")
+        role_str: Optional[str] = payload.get("role")
         if not username or not role_str:
             raise credentials_exception
         return CurrentUser(username=username, role=Role(role_str))
     except (InvalidTokenError, ValueError):
         raise credentials_exception
-    
+
+
 def require_roles(allowed_roles: List[Role]):
-    """Dependency factory that enforces RBAC and returns 403 Forbidden if unauthorized."""
     def role_checker(current_user: CurrentUser = Depends(get_current_owner)) -> CurrentUser:
         if current_user.role not in allowed_roles:
             raise HTTPException(
@@ -155,19 +146,18 @@ def require_roles(allowed_roles: List[Role]):
         return current_user
     return role_checker
 
-# FastAPI Application & Routes
+
+# FastAPI App
 
 app = FastAPI(
-    title="Request API Service",
-    description="Public entry point with OAuth2 Bearer RBAC authentication.",
+    title="Request API Service (Public Gateway)",
+    description="Public entry point with OAuth2 Bearer RBAC authentication, owns api.requests, and proxies runs to Orchestrator.",
     version="2.0.0",
 )
 
 
 @app.post("/auth/token", response_model=TokenResponse, tags=["Authentication"])
 def login_for_demo_token(form_data: OAuth2PasswordRequestForm = Depends()):
-
-    # Issues a Bearer JWT for demo users.
     user = DEMO_USERS.get(form_data.username)
     if not user or form_data.password != user["password"]:
         raise HTTPException(
@@ -176,12 +166,12 @@ def login_for_demo_token(form_data: OAuth2PasswordRequestForm = Depends()):
             headers={"WWW-Authenticate": "Bearer"},
         )
     token = create_access_token(username=form_data.username, role=user["role"])
-    return TokenResponse(access_token=token)
+    return TokenResponse(access_token=token, role=user["role"])
 
 
 @app.get("/health/live", tags=["Health"])
 def health_live():
-    return {"status": "alive"}
+    return {"status": "alive", "service": "request_api"}
 
 
 @app.get(
@@ -199,6 +189,7 @@ def health_ready(db: Session = Depends(get_db)):
             detail="Database unavailable",
         )
 
+# Request CRUD Routes (api.requests)
 
 @app.post(
     "/requests",
@@ -206,8 +197,8 @@ def health_ready(db: Session = Depends(get_db)):
     status_code=status.HTTP_201_CREATED,
     tags=["Requests"],
     responses={
-        401: {"model": ErrorResponse, "description": "Unauthorized"},
-        403: {"model": ErrorResponse, "description": "Forbidden (viewers cannot create)"},
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
     },
 )
 def create_request(
@@ -215,7 +206,6 @@ def create_request(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_roles([Role.ADMIN, Role.MANAGER])),
 ):
-    # RBAC
     record = RequestRecord(
         owner_id=current_user.username,
         title=payload.title,
@@ -231,7 +221,7 @@ def create_request(
     "/requests",
     response_model=List[RequestResponse],
     tags=["Requests"],
-    responses={401: {"model": ErrorResponse, "description": "Unauthorized"}},
+    responses={401: {"model": ErrorResponse}},
 )
 def list_requests(
     limit: int = Query(10, ge=1, le=100),
@@ -239,10 +229,6 @@ def list_requests(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_owner),
 ):
-    """
-    `admin` & `manager`: see all requests.
-    `viewer1` & `viewer2`: see only their own requests.
-    """
     query = db.query(RequestRecord)
     if current_user.role == Role.VIEWER:
         query = query.filter(RequestRecord.owner_id == current_user.username)
@@ -258,10 +244,7 @@ def list_requests(
     "/requests/{request_id}",
     response_model=RequestResponse,
     tags=["Requests"],
-    responses={
-        401: {"model": ErrorResponse, "description": "Unauthorized"},
-        404: {"model": ErrorResponse, "description": "Request not found or not owned"},
-    },
+    responses={401: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
 )
 def get_request(
     request_id: uuid.UUID,
@@ -273,22 +256,20 @@ def get_request(
         query = query.filter(RequestRecord.owner_id == current_user.username)
     record = query.first()
     if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Request not found",
-        )
+        raise HTTPException(status_code=404, detail="Request not found")
     return record
+
 
 @app.delete(
     "/requests/{request_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Requests"],
     responses={
-        401: {"model": ErrorResponse, "description": "Unauthorized"},
-        403: {"model": ErrorResponse, "description": "Forbidden (admin only)"},
-        404: {"model": ErrorResponse, "description": "Request not found"},
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
     },
-)   # Only for Admin
+)
 def delete_request(
     request_id: uuid.UUID,
     db: Session = Depends(get_db),
@@ -296,10 +277,115 @@ def delete_request(
 ):
     record = db.query(RequestRecord).filter(RequestRecord.id == request_id).first()
     if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Request not found",
-        )
+        raise HTTPException(status_code=404, detail="Request not found")
     db.delete(record)
     db.commit()
     return None
+
+
+# Proxied Run Routes
+
+@app.post(
+    "/requests/{request_id}/runs",
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["Runs (Proxied)"],
+    responses={
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+)
+async def start_request_run(
+    request_id: uuid.UUID,
+    file: UploadFile = File(..., description="CAD drawing image (PNG/JPEG)"),
+    prompt: Optional[str] = Form(default=None, description="Optional override; defaults to request description"),
+    idempotency_key: str = Header(..., description="Unique key for idempotent run creation"),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_roles([Role.ADMIN, Role.MANAGER])),
+):
+    record = db.query(RequestRecord).filter(RequestRecord.id == request_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    file_bytes = await file.read()
+    correlation_id = str(uuid.uuid4())
+    headers = {
+        "X-Internal-Service-Key": INTERNAL_SERVICE_KEY,
+        "X-Owner-ID": current_user.username,
+        "Idempotency-Key": idempotency_key,
+        "X-Correlation-ID": correlation_id,
+    }
+    files = {"file": (file.filename, file_bytes, file.content_type)}
+    data = {
+        "prompt": prompt or record.description,
+        "request_id": str(record.id),
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(
+                f"{ORCHESTRATOR_URL}/internal/runs",
+                headers=headers,
+                files=files,
+                data=data,
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Orchestrator unavailable: {exc}",
+        )
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
+
+
+@app.get(
+    "/runs/{run_id}",
+    tags=["Runs (Proxied)"],
+    responses={401: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+)
+async def get_run_status(
+    run_id: uuid.UUID,
+    current_user: CurrentUser = Depends(get_current_owner),
+):
+    headers = {
+        "X-Internal-Service-Key": INTERNAL_SERVICE_KEY,
+        "X-Owner-ID": current_user.username,
+        "X-Role": current_user.role.value,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(f"{ORCHESTRATOR_URL}/internal/runs/{run_id}", headers=headers)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail=f"Orchestrator unavailable: {exc}")
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
+
+
+@app.get(
+    "/runs/{run_id}/steps",
+    tags=["Runs (Proxied)"],
+    responses={401: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+)
+async def get_run_steps(
+    run_id: uuid.UUID,
+    current_user: CurrentUser = Depends(get_current_owner),
+):
+    headers = {
+        "X-Internal-Service-Key": INTERNAL_SERVICE_KEY,
+        "X-Owner-ID": current_user.username,
+        "X-Role": current_user.role.value,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(f"{ORCHESTRATOR_URL}/internal/runs/{run_id}/steps", headers=headers)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail=f"Orchestrator unavailable: {exc}")
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
